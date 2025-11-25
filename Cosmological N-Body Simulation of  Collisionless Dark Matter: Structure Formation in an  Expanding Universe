@@ -1,0 +1,306 @@
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy.fft import fftn, ifftn
+
+"""
+Cosmological N-Body Simulation
+Author: Imam Hossen
+Description:
+    Evolves collisionless dark matter particles in an expanding universe
+    using Newtonian gravity in comoving coordinates.
+
+    Physics:
+    - Comoving formulation: x = r / a(t)
+    - Time integration: Symplectic Kick-Drift-Kick (Leapfrog)
+    - Initial Conditions: Zel'dovich approximation from a power-law spectrum
+    - Force Calculation: Direct Summation with Softening & Minimum Image Convention
+
+    Units:
+    - Length: Mpc/h
+    - Mass: 10^10 M_sun/h
+    - Time: Internal code units (normalized to 1/H0)
+"""
+
+# ==========================================
+# 1. Configuration & Constants
+# ==========================================
+
+class Config:
+    # Simulation Parameters
+    N_PARTICLES = 32**3      # 32,768 particles (Keep small for direct sum)
+    GRID_SIZE = 32           # Grid for Initial Conditions (FFT)
+    BOX_SIZE = 100.0         # Comoving box size [Mpc/h]
+
+    # Cosmology (Matter Dominated, Omega_m = 1.0)
+    H0 = 70.0                # Hubble Constant [km/s/Mpc]
+    OMEGA_M = 1.0            # Matter density parameter
+
+    # Integration
+    Z_START = 50.0           # Starting redshift
+    Z_END = 0.0              # Ending redshift
+    N_STEPS = 200            # Number of time steps
+
+    # Numerical
+    SOFTENING = 0.05 * (BOX_SIZE / GRID_SIZE)  # Softening length (epsilon)
+    SEED = 42                # Random seed for reproducibility
+
+# ==========================================
+# 2. Physics & Helper Functions
+# ==========================================
+
+def get_scale_factor(time_t):
+    """
+    Returns scale factor a(t) assuming Matter Dominated Universe (EdS).
+    In EdS: a(t) ~ t^(2/3).
+    We normalize such that a(t=1) = 1 (today).
+    """
+    return time_t**(2/3)
+
+def get_hubble_parameter(a):
+    """
+    Returns H(a) in code units.
+    Friedmann Eq for Omega_m=1: H(a) = H0 / a^(3/2)
+    """
+    # In internal units where H0 ~ 1/t_univ, H ~ 2/(3t)
+    # We use explicit time derivative relation: H = \dot{a}/a
+    return 1.0 / (1.5 * a**(1.5)) # Simplified for a ~ t^(2/3)
+
+def power_spectrum(k):
+    """
+    Primordial Power Spectrum P(k) ~ k^n.
+    Here we use a spectral index n_s = -1 (approximate CDM on cluster scales).
+    """
+    # The k=0 mode is handled by setting k_sq[0,0,0] = 1.0 in generate_initial_conditions
+    # so k will not be 0 here where it matters for k**(-1.0).
+    return k**(-1.0)
+
+# ==========================================
+# 3. Initial Conditions (Zel'dovich Approx)
+# ==========================================
+
+def generate_initial_conditions(conf):
+    """
+    Generates particle positions and velocities using the Zel'dovich Approximation.
+
+    Method:
+    1. Generate Gaussian Random Field for density contrast delta(k).
+    2. Convert to potential phi(k) via Poisson Eq: -k^2 phi = delta.
+    3. Compute displacement field Psi = -grad(phi).
+    4. Displace particles: x = q + D(a) * Psi
+    """
+    np.random.seed(conf.SEED)
+    N = conf.GRID_SIZE
+    L = conf.BOX_SIZE
+
+    # k-space grid
+    k_vals = 2 * np.pi * np.fft.fftfreq(N, d=L/N)
+    kx, ky, kz = np.meshgrid(k_vals, k_vals, k_vals, indexing='ij')
+    k_sq = kx**2 + ky**2 + kz**2
+    k_sq[0,0,0] = 1.0 # Avoid division by zero
+
+    # Generate Gaussian Random Field in Fourier space
+    amplitude = np.sqrt(power_spectrum(np.sqrt(k_sq)))
+    phase = np.random.uniform(0, 2*np.pi, (N, N, N))
+    delta_k = amplitude * np.exp(1j * phase)
+    delta_k[0,0,0] = 0 # Zero mean density
+
+    # Zel'dovich Displacement Potential: Psi_k = -i (k / k^2) * delta_k
+    # We compute displacements for x, y, z components
+    displacements = []
+    for k_comp in [kx, ky, kz]:
+        psi_k = -1j * (k_comp / k_sq) * delta_k
+        psi_real = np.fft.ifftn(psi_k).real * (N**3) # Normalize FFT
+        displacements.append(psi_real.flatten())
+
+    displacements = np.array(displacements).T # Shape (N_part, 3)
+
+    # Uniform Lagrangian coordinates (grid)
+    q_1d = np.linspace(0, L, N, endpoint=False)
+    qx, qy, qz = np.meshgrid(q_1d, q_1d, q_1d, indexing='ij')
+    q = np.column_stack((qx.flatten(), qy.flatten(), qz.flatten()))
+
+    # Apply Zel'dovich Displacement
+    # Scale factor for ICs
+    a_init = 1.0 / (1.0 + conf.Z_START)
+
+    # Growth factor D(a) ~ a for Matter Dominated
+    # Amplitude normalization (arbitrary for qualitative demo, usually sigma8)
+    growth_norm = 2.0
+
+    pos = q + a_init * growth_norm * displacements
+    pos = np.mod(pos, L) # Enforce periodicity
+
+    # Peculiar Velocities: v = a * \dot{x} = a * \dot{D} * Psi
+    # \dot{D} = H * D * f (growth rate f ~ 1 for Omega_m=1)
+    # v ~ a * H * D * Psi
+    H_init = get_hubble_parameter(a_init)
+    vel = a_init * H_init * (a_init * growth_norm * displacements)
+
+    return pos, vel
+
+# ==========================================
+# 4. Force Calculation (Direct Summation)
+# ==========================================
+
+def compute_forces(pos, conf):
+    """
+    Computes gravitational acceleration using O(N^2) direct summation.
+    Includes Softening and Minimum Image Convention for periodic BCs.
+    """
+    N = len(pos)
+    L = conf.BOX_SIZE
+    acc = np.zeros_like(pos)
+
+    # We process in chunks to avoid memory overflow on huge N (optional optimization)
+    # But for N=32^3, pure vectorization is too RAM heavy.
+    # Let's downsample for the demo loop if N is large,
+    # OR assume user runs with small N for testing.
+    # Here we implement a naive loop optimized with numpy broadcasting for medium N.
+
+    # NOTE: For N > 5000, this will be slow.
+    # Switch to N=512 particles for fast laptop demo if needed.
+
+    for i in range(N):
+        # Distance vectors from particle i to all others
+        dx = pos[:, 0] - pos[i, 0]
+        dy = pos[:, 1] - pos[i, 1]
+        dz = pos[:, 2] - pos[i, 2]
+
+        # Minimum Image Convention (Periodic BCs)
+        dx = dx - L * np.round(dx / L)
+        dy = dy - L * np.round(dy / L)
+        dz = dz - L * np.round(dz / L)
+
+        r_sq = dx**2 + dy**2 + dz**2
+
+        # Softening
+        r_soft = r_sq + conf.SOFTENING**2
+        r_inv3 = r_soft**(-1.5)
+
+        # Acceleration (G=1 in code units for simplicity)
+        # a_x = Sum (m_j * dx * r_inv3)
+        # mass is uniform = 1.0 / N
+        mass = 1.0
+
+        acc[i, 0] = np.sum(dx * r_inv3)
+        acc[i, 1] = np.sum(dy * r_inv3)
+        acc[i, 2] = np.sum(dz * r_inv3)
+
+    return acc * mass
+
+# ==========================================
+# 5. Main Simulation Loop (KDK)
+# ==========================================
+
+def run_simulation():
+    # 1. Setup
+    conf = Config()
+    # OVERRIDE N for fast demo performance on laptop
+    conf.GRID_SIZE = 16
+    conf.N_PARTICLES = conf.GRID_SIZE**3
+
+    print(f"Initializing Simulation with {conf.N_PARTICLES} particles...")
+
+    # Time variables (t=0 is Big Bang, t=1 is Today)
+    # In EdS, a = t^(2/3) => t = a^(3/2)
+    a_start = 1.0 / (1.0 + conf.Z_START)
+    t_start = a_start**(1.5)
+    t_end = 1.0
+    dt = (t_end - t_start) / conf.N_STEPS
+
+    t = t_start
+    a = a_start
+
+    # 2. Generate ICs
+    pos, vel = generate_initial_conditions(conf)
+
+    # 3. Initial Force Calculation
+    acc = compute_forces(pos, conf)
+
+    # Storage for snapshots
+    history = []
+
+    print(f"Starting Integration from z={conf.Z_START} to z={conf.Z_END}")
+
+    # 4. Main Loop (Kick-Drift-Kick)
+    for step in range(conf.N_STEPS):
+
+        # --- First Kick ---
+        # v(t + dt/2) = v(t) + acc(t) * dt/2 * scaling
+        # EOM: d(v)/dt + 2Hv = F/a^3
+        # In symplectic KDK, we usually treat the drag term analytically.
+        # Approx: v_half = v + (acc / a^3 - 2 * H * v) * (dt / 2)
+
+        H = get_hubble_parameter(a)
+        drag = 1.0 - H * dt # Simple first order drag approx
+
+        # Update Velocity (half step)
+        vel = vel * drag + (acc / a**3) * (dt / 2.0)
+
+        # --- Drift ---
+        # x(t + dt) = x(t) + v(t + dt/2) * dt / a^2
+        # (Velocity here is peculiar velocity v = a*dx/dt)
+
+        # Update Time to half-step for drift factor
+        t_half = t + 0.5 * dt
+        a_half = get_scale_factor(t_half)
+
+        pos = pos + (vel / a_half**2) * dt
+
+        # Enforce Periodic BCs
+        pos = np.mod(pos, conf.BOX_SIZE)
+
+        # --- Compute Forces at new position ---
+        t += dt
+        a = get_scale_factor(t)
+        acc = compute_forces(pos, conf)
+
+        # --- Second Kick ---
+        H_new = get_hubble_parameter(a)
+        drag_new = 1.0 - H_new * dt
+
+        vel = vel * drag_new + (acc / a**3) * (dt / 2.0)
+
+        # Progress Log
+        if step % 10 == 0:
+            z_current = (1.0 / a) - 1.0
+            print(f"Step {step}/{conf.N_STEPS} | z = {z_current:.2f}")
+            history.append(pos.copy())
+
+    return np.array(history), conf
+
+# ==========================================
+# 6. Visualization
+# ==========================================
+
+def plot_results(history, conf):
+    """
+    Plots the evolution of the cosmic web.
+    """
+    print("Plotting results...")
+    fig, axes = plt.subplots(1, 3, figsize=(15, 5))
+
+    # Indices to plot (Start, Middle, End)
+    indices = [0, len(history)//2, len(history)-1]
+    titles = [f"z = {conf.Z_START}", f"z ~ {conf.Z_START/2}", "z = 0"]
+
+    for ax, idx, title in zip(axes, indices, titles):
+        data = history[idx]
+        # Project 2D slice (x-y plane, taking a slab of z)
+        slab_mask = (data[:, 2] < conf.BOX_SIZE * 0.2) # 20% slice
+        slice_data = data[slab_mask]
+
+        ax.scatter(slice_data[:, 0], slice_data[:, 1], s=0.5, alpha=0.7, c='navy')
+        ax.set_xlim(0, conf.BOX_SIZE)
+        ax.set_ylim(0, conf.BOX_SIZE)
+        ax.set_aspect('equal')
+        ax.set_title(title)
+        ax.set_xlabel("x [Mpc/h]")
+        if idx == 0: ax.set_ylabel("y [Mpc/h]")
+
+    plt.tight_layout()
+    plt.show()
+
+if __name__ == "__main__":
+    snapshots, config = run_simulation()
+    plot_results(snapshots, config)
